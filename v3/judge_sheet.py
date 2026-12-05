@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """judge 用シート: VLM に見せる画像を 1 枚だけ作る（元絵｜v3 清書、同じ 8x8 グリッド付き）。
 
+絵の縦横比は保つ。1 枚ぶんの面積が size×size になるように縮め、縦長と正方形の絵は左右に、横長の絵は上下に並べる
+（横長を左右に並べると、シートが細長くなって細部が潰れる）。グリッドは縦横をそれぞれ 8 等分する（セルは絵と同じ縦横比）。
+
 右側には「判断が要るもの」だけ番号を振る:
   T<n> (青)   トーン境界の候補線 ― 線にするなら accept_tone_edges に番号を書く
   B<id> (赤縁) ベタと判定した領域 ― トーンの誤判定なら reject_betas に番号を書く
@@ -28,14 +31,17 @@ X_COLORS = [(255, 140, 0), (210, 0, 190), (0, 150, 60), (0, 150, 170), (130, 70,
 COLS = "ABCDEFGH"
 
 
-def draw_grid(img, size):
-    c = size // GRID
+def draw_grid(img):
+    """縦横をそれぞれ 8 等分する（apply_ops.py のセルの決め方と同じ）"""
+    h, w = img.shape[:2]
+    xs = [round(i * w / GRID) for i in range(GRID + 1)]
+    ys = [round(i * h / GRID) for i in range(GRID + 1)]
     for i in range(1, GRID):
-        cv2.line(img, (i * c, 0), (i * c, size), (150, 200, 150), 1)
-        cv2.line(img, (0, i * c), (size, i * c), (150, 200, 150), 1)
+        cv2.line(img, (xs[i], 0), (xs[i], h), (150, 200, 150), 1)
+        cv2.line(img, (0, ys[i]), (w, ys[i]), (150, 200, 150), 1)
     for gy in range(GRID):
         for gx in range(GRID):
-            cv2.putText(img, COLS[gx] + str(gy + 1), (gx * c + 3, gy * c + 13),
+            cv2.putText(img, COLS[gx] + str(gy + 1), (xs[gx] + 3, ys[gy] + 13),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 130, 0), 1, cv2.LINE_AA)
 
 
@@ -56,9 +62,11 @@ def main():
     doc = json.loads((out / "strokes.json").read_text(encoding="utf-8"))
     cj = json.loads((out / "candidates.json").read_text(encoding="utf-8"))
     cands, textures = cj["tone_edges"][:a.max_cands], cj.get("textures", [])
-    sc = a.size / doc["image"]["width"]
-    orig = cv2.resize(np.asarray(Image.open(a.image).convert("RGB")), (a.size, a.size), interpolation=cv2.INTER_AREA)
-    ren = cv2.resize(render(doc), (a.size, a.size), interpolation=cv2.INTER_AREA)
+    W, H = doc["image"]["width"], doc["image"]["height"]
+    sc = a.size / float(np.sqrt(W * H))
+    pw, ph = int(round(W * sc)), int(round(H * sc))
+    orig = cv2.resize(np.asarray(Image.open(a.image).convert("RGB")), (pw, ph), interpolation=cv2.INTER_AREA)
+    ren = cv2.resize(render(doc), (pw, ph), interpolation=cv2.INTER_AREA)
     right = np.stack([ren] * 3, -1).copy()
     by_id = {s["id"]: s for s in doc["strokes"]}
     for g in textures:
@@ -86,9 +94,12 @@ def main():
     for g in textures:
         label(right, "X%d(%d)" % (g["gid"], g["count"]), int(g["at"][0] * sc) + 2, int(g["at"][1] * sc),
               tuple(int(0.75 * v) for v in X_COLORS[(g["gid"] - 1) % len(X_COLORS)]))
-    draw_grid(orig, a.size)
-    draw_grid(right, a.size)
-    sheet = np.hstack([orig, np.full((a.size, 4, 3), 90, np.uint8), right])
+    draw_grid(orig)
+    draw_grid(right)
+    if W > H:
+        sheet = np.vstack([orig, np.full((4, pw, 3), 90, np.uint8), right])
+    else:
+        sheet = np.hstack([orig, np.full((ph, 4, 3), 90, np.uint8), right])
     Image.fromarray(sheet).save(out / "judge_sheet.png")
     print("judge sheet:", out / "judge_sheet.png", sheet.shape[:2], f"cands={len(cands)} betas={len(betas)} textures={len(textures)}")
 

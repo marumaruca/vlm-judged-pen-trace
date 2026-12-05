@@ -16,7 +16,7 @@ description: pen-trace v3 の判定役。決定的トレーサ（v3/trace_v3.py�
    PY v3/judge_sheet.py <input.png> <out>
    PY v3/merge_cands.py <input.png> <out>
    ```
-2. `<out>/judge_sheet.png` を **1 回だけ** 見る。左が元絵、右が清書。両方に同じ 8×8 グリッド（A1〜H8）。
+2. `<out>/judge_sheet.png` を **1 回だけ** 見る。左が元絵、右が清書（横長の絵では、上が元絵、下が清書）。両方に同じ 8×8 グリッド（A1〜H8。縦横をそれぞれ 8 等分）。
    右の青い線 `T<n>` はトーン境界の候補、赤縁 `B<id>` はベタと判定した領域、
    橙などの色の短い線のまとまり `X<n>(本数)` は「トーンの質感かもしれない線」（番号はまとまりごとに 1 つ。色はまとまりごとに違う）。
    `X` が出るのは、既定の版（`--profile recall`）でトレースした出力だけ。`--profile clean` の出力には出ない。
