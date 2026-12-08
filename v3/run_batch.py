@@ -5,7 +5,8 @@ Usage: python run_batch.py <input_dir> <out_root> [--sheet] [--profile recall|cl
 --profile は細線の拾い方（trace_v3.py と同じ。既定は recall）。
 --jobs は並列に動かすプロセスの数（既定 1）。画像ごとに独立なので、結果は並列でも変わらない。
 --glob は入力にするファイル名の型（既定 *.png）。入力フォルダに一覧画像などが混ざっているときに絞る。
-出力: out_root/<name>/{strokes.json, strokes.clip, candidates.json, layers.png, out_*.png[, judge_sheet.png, merge_atlas.png, merge_cands.json]}
+出力: out_root/<name>/{strokes.json, strokes.clip, tone.png, beta.png, candidates.json, layers.png, out_*.png[, judge_sheet.png, merge_atlas.png, merge_cands.json]}
+      （tone.png と beta.png は塗りの層。.clip の書き出しが一緒に作る。paint.py）
       out_root/summary.csv（本数・点数・再現率/適合率・線幅振動の警告数・処理秒）
       out_root/errors.json（途中で失敗した画像があるときだけ。ほかの画像は最後まで処理する）
 指標が悪い画像（recall<97% など）だけを judge / 人手に回す、というゲートに使う。

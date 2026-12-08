@@ -15,7 +15,8 @@ ops.json:
   "verdict": "ok" | "needs_human" | "reject_image",
   "notes": "..."
 }
-出力: outdir/strokes_final.json と、人が確認するための outdir/strokes_final.clip
+出力: outdir/strokes_final.json と、人が確認するための outdir/strokes_final.clip、塗りの層 outdir/tone_final.png・beta_final.png
+      （落とした線はトーンに戻り、取り消したベタはベタの層から外れる。paint.py）
 Usage: python apply_ops.py outdir ops.json
 """
 import json

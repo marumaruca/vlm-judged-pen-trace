@@ -10,8 +10,9 @@
            → [E] 本当の尖りでだけ分割 → 切れた片を 1 本の滑らかな線で通せるなら統合   longfit.py
            → [F] 衝突端を相手ストロークの中心線へスナップ
            → 制御点の位置と半径を最小二乗で当てはめ（許容内で最少の点数）        longfit.py
+           → [G] ベタの塗りを閉ストローク（fill 付き）にする。縁はインクの縁（当てはめの前に作る）   betafit.py
+              輪郭の帯を通る線は、塗りの縁から半径ぶん内側へ戻して当てはめ、半径を縁までの距離に抑える
            → 既に描かれたインクしか担わない短片を捨てる                                longfit.py
-           → [G] ベタの内側の塗りを閉ストローク（fill 付き）にする                        betafit.py
            → 線・輪郭・塗りを描いて残るインクの塊を、重ね書きの小ストロークで補う        longfit.py
 
 パラメータは全画像で固定。意味の判断が要る箇所は候補として出力し、judge（VLM）が選ぶ。
@@ -736,6 +737,105 @@ def cover_residual(pieces, line, beta, edt, min_gain=0.5, spread=2.5):
 # ----------------------------------------------------------------------------
 # メイン
 # ----------------------------------------------------------------------------
+R_MIN = 0.3  # 線の半径の下限（px）
+SNAP = 1.0   # 輪郭の帯の点を、縁から半径ぶんの位置へ戻す量の上限（px）
+SNAP_SMOOTH = 2.5  # 戻す量を、線に沿って均す幅（弧長 σ、px）。小さいほど縁の細かい凹凸まで追い、線の変曲と制御点が増える
+
+
+def ink_distance(cov):
+    """インクの縁（cov が 0.5 の等高線。cov は layers の "solid"）までの距離（px。インクの中で正）と、その勾配の大きさ。2 倍の格子で測る。
+    どちらも (2H, 2W) で、画像の点 (x, y) は格子の (2y+0.5, 2x+0.5) に当たる。
+    勾配は、縁が片側にだけある所で 1 に近く、両側の縁から同じだけ離れた所（細いベタの芯）で 0 に近い"""
+    H, W = cov.shape
+    up = cv2.resize(cov, (2 * W, 2 * H), interpolation=cv2.INTER_LINEAR) >= 0.5
+    dist = (ndi.distance_transform_edt(up) * 0.5 - 0.25).astype(np.float32)
+    gy, gx = np.gradient(cv2.GaussianBlur(dist, (0, 0), 1.5))
+    return dist, 2.0 * np.hypot(gy, gx)
+
+
+def _at2(f, q):
+    return ndi.map_coordinates(f, [2.0 * q[:, 1] + 0.5, 2.0 * q[:, 0] + 0.5], order=1, mode="nearest")
+
+
+def snap_band(a, fe, ink, band, closed):
+    """輪郭の帯を通る点を、塗りの縁からちょうど半径ぶん内側へ戻す。a は 1px 間隔の点列 (n, 3)。
+
+    帯の骨格は縁から 1.5px 内側を通るが、均すと曲がりの内側へ縮む。ベタの中の白抜き（白い線、ハイライト）を囲む
+    輪は白抜きの側へ縮み、半径はそのままなので、線が白へはみ出す（p1-5 で、帯の点の 37% が 0.3px 以上）。
+    合わせる相手は、塗りの縁（滑らかに当てはめた多角形）。画素から測った距離（0.25px 刻み）に合わせると、線が段を拾う
+    （同じ均し幅で、輪郭の線の infl100 が 2.9 → 3.3）。
+    縁に沿って走る点だけを動かす（縁を横切ってベタへ入ってくる線は、動かすと線の向きに詰まるだけ）。
+    両側に縁がある細いベタの芯と、近くに塗りの縁が無い点（塗りにならなかった小さな白抜きのまわり）は動かさない。
+    戻しても、当てはめ（許容 0.9〜1.3px）でまた縁へ寄る所は残る。そこは clamp_in_fill が半径を抑える。"""
+    if fe is None or len(a) < 3:
+        return a
+    H, W = band.shape
+    m = band[np.clip(np.round(a[:, 1]).astype(int), 0, H - 1), np.clip(np.round(a[:, 0]).astype(int), 0, W - 1)]
+    if not m.any():
+        return a
+    a = a.copy()
+    for _ in range(2):
+        d, u = fe.query(a[:, :2])
+        tx, ty = np.gradient(gauss_1d(a[:, 0], 1.0, closed)), np.gradient(gauss_1d(a[:, 1], 1.0, closed))
+        along = np.abs(tx * u[:, 0] + ty * u[:, 1]) < 0.5 * np.maximum(np.hypot(tx, ty), 1e-6)
+        ok = m & along & (d > -0.5) & (d < a[:, 2] + 1.5) & (_at2(ink[1], a) > 0.4)
+        move = gauss_1d(np.where(ok, np.clip(a[:, 2] - d, -SNAP, SNAP), 0.0), SNAP_SMOOTH, closed)
+        a[:, :2] += move[:, None] * u
+    return a
+
+
+def clamp_in_fill(strokes, fills, fe, ink, shape):
+    """塗りの中を通る線（ベタの輪郭の線、ベタへ入っていく線）の半径を、インクの縁までの距離に抑える。
+
+    ベタの形は塗りが決める（塗りの縁はインクの縁にある）。輪郭の線は塗りの下にあるので、細くなっても絵は変わらないが、
+    縁より外へはみ出すと、ベタの中の白い線やハイライトを覆う。線は滑らかに当てはめるので、縁の凹凸や尖った先では
+    中心が縁へ寄り、もとの半径（およそ 1.3px）のままでは白へはみ出す（snap_band で中心を戻した後でも、p1-5 で 3 割の点が 0.3px 以上）。
+    抑えた後の輪郭の線は、所々で細くなる（p1-5 で、半径の中央値 1.3 → 1.0）。"""
+    if not fills:
+        return
+    H, W = shape
+    inside = longfit.raster(fills, (H, W), ss=2) >= 0.5
+    for s in strokes:
+        if s["tag"] not in ("line", "beta_edge") or len(s["points"]) < 2:
+            continue
+        P = np.array([[p["x"], p["y"], p["r"]] for p in s["points"]], float)
+        C = longfit.csp_samples(P, bool(s["closed"]), step=0.5)
+        xi = np.clip(np.round(C[:, 0]).astype(int), 0, W - 1)
+        yi = np.clip(np.round(C[:, 1]).astype(int), 0, H - 1)
+        m = inside[yi, xi]
+        if not m.any():
+            continue
+        # 縁までの距離は、塗りの縁からと、インクの縁からの大きいほう。ベタへ入ってくる線は、塗りの縁を横切る所で
+        # 塗りの縁からの距離が 0 になるが、インクの縁（線自身の縁）からは半径ぶん離れている
+        fd, idist = fe.query(C[:, :2])[0], _at2(ink[0], C)
+        d = np.maximum(fd, idist)
+        if s["tag"] == "beta_edge":
+            # 輪郭の線が塗りの外へ出る所も抑える。小さな白抜きを囲む輪は、滑らかな輪として当てはめるので、白抜きの尖った先を
+            # 横切る（中心が白の上を通る）。塗りの中だけを見ていると、そこは元の半径のまま白を覆う。
+            # 塗りの縁の近く（3px 以内）で塗りの外にある標本は、インクの縁までの距離に抑える（白の上なら下限の細さになる）。
+            # インクの縁までの距離は 0.25px 刻みなので、そのぶんは許す（ベタから出ていく線の続きを細らせない）
+            out = ~m & (fd > -3.0)
+            d = np.where(out, idist + 0.25, d)
+            m = m | out
+        d = d[m]
+        # 標本ごとの上限を、いちばん近い制御点に持たせる
+        own = cKDTree(P[:, :2]).query(C[m, :2])[1]
+        lim = np.full(len(P), np.inf)
+        np.minimum.at(lim, own, np.maximum(d, R_MIN))
+        if not (lim < P[:, 2]).any():
+            continue
+        R = np.minimum(P[:, 2], lim)
+        if len(R) >= 3:
+            # 抑えた半径は、縁の凹凸に沿って 1 点ごとに上下する（線幅振動の警告が 3 倍になった）。塗りの中の点に限って、
+            # 1 点だけの山を前後の点の高さまで下げる。下げるだけなので縁は越えず、下は塗りなので絵も変わらない
+            mode = "wrap" if s["closed"] else "nearest"
+            flat = ndi.maximum_filter1d(ndi.minimum_filter1d(R, 3, mode=mode), 3, mode=mode)
+            R = np.where(np.isfinite(lim), np.minimum(R, flat), R)
+        for p, r, v in zip(s["points"], P[:, 2], R):
+            if v < r:
+                p["r"] = round(float(v), 2)
+
+
 def trace(gray: np.ndarray, verbose=True, profile="recall"):
     t0 = time.time()
     H, W = gray.shape
@@ -893,6 +993,12 @@ def trace(gray: np.ndarray, verbose=True, profile="recall"):
         print(f"  cover_residual: {n_ext} ends extended, width restored on {n_up} strokes")
 
     # グレード・ペン種・自由端の入り抜き
+    # ベタの塗りを先に作る。輪郭の帯を通る線は、塗りの縁に合わせる
+    import sys as _sys
+    fills = betafit.fill_strokes(Lr["solid"], beta, beta_in, beta_lab, _sys.modules[__name__], verbose=verbose)
+    fe = betafit.FillEdge(fills) if fills else None
+    ink_d = ink_distance(Lr["solid"])
+    band = beta & beta_near
     strokes = []
     for p in out:
         a = p["arr"]
@@ -932,6 +1038,7 @@ def trace(gray: np.ndarray, verbose=True, profile="recall"):
             ext = max(1.0, min(tip[2] + 0.5, 3.0))
             newp = np.array([[tip[0] + d[0] / nd * ext, tip[1] + d[1] / nd * ext, 0.3]])
             a = np.vstack([newp, a]) if end == 0 else np.vstack([a, newp])
+        a = snap_band(a, fe, ink_d, band, p["closed"])
         a[:, 0] = np.clip(a[:, 0], 0, W - 1)
         a[:, 1] = np.clip(a[:, 1], 0, H - 1)
         tol_xy, tol_r = longfit.fit_tolerances(grade)
@@ -952,9 +1059,8 @@ def trace(gray: np.ndarray, verbose=True, profile="recall"):
 
     strokes, _ = longfit.prune_redundant(strokes, beta_in, verbose=verbose)
 
-    # [G] ベタの内側の塗り
-    import sys as _sys
-    fills = betafit.fill_strokes(beta, beta_in, beta_lab, _sys.modules[__name__], verbose=verbose)
+    # [G] ベタの塗りは、上で先に作ってある
+    clamp_in_fill(strokes, fills, fe, ink_d, (H, W))
     # 線・ベタの輪郭・塗りを実際に描いたときに残るインクの塊（インク溜まり、合流部の股、付け根の隅）を、重ね書きで補う
     drawn = longfit.raster(strokes + fills, (H, W))
     canvas = drawn >= 0.5

@@ -320,7 +320,9 @@ def csp_samples(P, closed, step=0.5, corner_deg=65.0):
 
 def raster(strokes, shape, ss=3, fill=True):
     """ストローク群を描いたときの被覆率（0〜1, float32）。線は csp_samples の標本に円を置いて描く。
-    fill=True なら、塗りを持つ閉ストローク（ベタの内側）を先に塗る（黒ベタ → 白抜きの順）。塗りの輪郭は描かない。"""
+    fill=True なら、塗りを持つ閉ストローク（ベタの内側）を先に塗る。塗りの輪郭は描かない。
+    塗りは囲む面積の大きい順に重ねる（黒ベタ → その中の白抜き → 白抜きの中にある別の黒ベタ → …）。
+    「黒を全部塗ってから白抜きを全部抜く」順にすると、白抜きの中にある黒ベタ（白い胸当ての上の黒いリボン）が消える。"""
     H, W = shape
     img = np.zeros((H * ss, W * ss), np.uint8)
     f = 16
@@ -337,10 +339,9 @@ def raster(strokes, shape, ss=3, fill=True):
         g = s.get("fill", {}).get("gray") if s.get("closed") else None
         todo.append((g, C))
     if fill:
-        for black in (True, False):
-            for g, C in todo:
-                if g is not None and (g >= 50) == black:
-                    cv2.fillPoly(img, [sub(C[:, :2]).astype(np.int32)], 1 if black else 0, cv2.LINE_8, 4)
+        polys = [(g, sub(C[:, :2]).astype(np.int32)) for g, C in todo if g is not None]
+        for g, q in sorted(polys, key=lambda t: -abs(cv2.contourArea((t[1] / f).astype(np.float32)))):
+            cv2.fillPoly(img, [q], 1 if g >= 50 else 0, cv2.LINE_8, 4)
     for g, C in todo:
         if g is not None:
             continue

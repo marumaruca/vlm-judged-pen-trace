@@ -5,10 +5,15 @@
   重ね書き   ベクター。インク溜まりなどを補う小ストローク（tag detail）。非表示にすれば線だけの見え方になる
   ベタ輪郭   ベクター。ベタの輪郭の線（tag beta_edge）
   線         ベクター。線ストローク（line / tone_edge）
-  ベタ塗り   ラスター。ベタの塗り（確認用。ベクターの塗りは .clip に無いため画像にしている）
+  ベタ塗り   ラスター。ベタの塗り（黒、濃さは不透明度）。入力の黒をそのまま写した画像で、縁も、中の白い線やハイライトも画素単位
+  トーン     ラスター。線とベタを取り除いた残りの濃淡（黒、濃さは不透明度。紙の白は透明）
   元絵       ラスター。入力画像（--image を渡すか、JSON の image.source が読めるとき）
 
-塗りの閉ストローク（beta_contour / beta_hole）はベクターとしては書き出さない（輪郭は beta_edge が担う）。
+「ベタ塗り」と「トーン」は paint.py が入力画像とストロークから作る。同じ内容を、.clip と同じ場所に画像でも書く
+（strokes.clip なら tone.png と beta.png、strokes_final.clip なら tone_final.png と beta_final.png）。
+入力画像が読めないときは「トーン」は無く、「ベタ塗り」は塗りの閉ストロークを描いたもの（2 値。縁は同じ位置）になる。
+塗りの閉ストローク（beta_contour / beta_hole）はベクターとしては書き出さない（ベタの形は「ベタ塗り」が持つ。
+「ベタ輪郭」の線は、その縁の内側に収まる）。
 vendor/clipvec（https://github.com/nekomimianko/clipvec, MIT）を使う。
 
 CLIP STUDIO が描く線は、指定の半径より細い。アンチエイリアス「弱」相当（AntiAlias = 1）で、半径にして約 0.6px
@@ -72,19 +77,30 @@ def export(doc, out_path, image_path=None, dpi=72.0, antialias=1):
     clip.con.execute("update BrushStyle set AntiAlias=?", (int(antialias),))
     names = [L["name"] for L in layers]
 
-    fills = [s for s in doc["strokes"] if s["tag"] in FILL_TAGS]
-    if fills:
-        m = render({"image": doc["image"], "strokes": fills}) < 128
+    def black(alpha):  # 黒で、濃さを不透明度に持つ画像
         rgba = np.zeros((H, W, 4), np.uint8)
-        rgba[m, 3] = 255
-        clip.add_raster_layer("ベタ塗り", rgba)
-        names.append("ベタ塗り")
+        rgba[..., 3] = alpha
+        return rgba
+
     src = image_path or doc["image"].get("source")
-    if src and Path(src).is_file():
-        im = Image.open(src).convert("RGBA")
-        if im.size == (W, H):
-            clip.add_raster_layer("元絵", np.asarray(im))
-            names.append("元絵")
+    im = Image.open(src) if src and Path(src).is_file() else None
+    if im is not None and im.size != (W, H):
+        im = None
+    fills = [s for s in doc["strokes"] if s["tag"] in FILL_TAGS]
+    if im is not None:
+        import paint
+        layers = paint.paint_layers(np.asarray(im.convert("L")), doc)
+        paint.save(layers, Path(out_path).parent, paint.suffix_of(out_path))
+        if fills:
+            clip.add_raster_layer("ベタ塗り", black(255 - layers["beta"]))
+            names.append("ベタ塗り")
+        clip.add_raster_layer("トーン", black(255 - layers["tone"]))
+        names.append("トーン")
+        clip.add_raster_layer("元絵", np.asarray(im.convert("RGBA")))
+        names.append("元絵")
+    elif fills:
+        clip.add_raster_layer("ベタ塗り", black(np.where(render({"image": doc["image"], "strokes": fills}) < 128, 255, 0)))
+        names.append("ベタ塗り")
     clip.save(str(out_path))
     return names
 

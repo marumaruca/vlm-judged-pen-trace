@@ -21,14 +21,15 @@ from skimage.feature import hessian_matrix, hessian_matrix_eigvals
 from skimage.morphology import skeletonize
 
 
-def ridge_strength(g):
-    """暗い尾根の強さ: ヘッセ行列（σ=1px）の固有値を、大きい順に 2 つ"""
-    ev = hessian_matrix_eigvals(hessian_matrix(g, sigma=1.0, order="rc", use_gaussian_derivatives=False))
-    return ev[0], ev[1]
+def ridge_strength(g, sigma=1.0):
+    """暗い尾根の強さ: ヘッセ行列（σ=sigma px）の固有値を、大きい順に 2 つ。σ² を掛けて、σ が違っても同じ物差しで比べられるようにする
+    （幅が σ ほどの線は、濃さが同じなら同じ強さになる）"""
+    ev = hessian_matrix_eigvals(hessian_matrix(g, sigma=sigma, order="rc", use_gaussian_derivatives=False))
+    return ev[0] * (sigma * sigma), ev[1] * (sigma * sigma)
 
 
 def faint_lines(g, ink, B, hi=12.0, lo=6.0, mean_min=14.0, min_len=4, aniso=0.6, bend_max=0.12, bend_free=1, ground="white",
-                bridge=True, ridge=None):
+                bridge=True, ridge=None, split=None):
     """白地の上の薄い細線（頬のハッチング、目の上の線、畳の目）の芯を、1 画素幅のマスクで返す。
 
     幅 1px ほどで濃さが半分程度の線は、均した濃さがインクのしきい値（背景の 62%）に届かず、丸ごと落ちる。
@@ -67,7 +68,11 @@ def faint_lines(g, ink, B, hi=12.0, lo=6.0, mean_min=14.0, min_len=4, aniso=0.6,
     残した線に接する枝分かれの画素は戻し、別々の芯の端が 1 画素あきで向かい合う所は埋める。
     長さ min_len 以上（既に取れたインクから続くものは、その半分以上）、まっすぐに近い（縦横の広がりが長さの 75% 以上。
     40px 以上は問わない）、折れが少ない、尾根の強さの平均が mean_min 以上。
-    網点や砂目、織り目のトーンでも、粒が並んだ筋がこの条件を通る。それは短い線として出る（分離しない）。"""
+    網点や砂目、織り目のトーンでも、粒が並んだ筋がこの条件を通る。それは短い線として出る（分離しない）。
+
+    split=True なら、芯を枝分かれの画素で切って 1 本ずつ見る（ground="any" ではいつもそうする）。線が格子や網になっている所
+    （屋根の垂木、柵）を白地で拾うときに使う。切らないと、網の全体が 1 つの塊として、枝分かれの多さで丸ごと落ちる。"""
+    split = (ground == "any") if split is None else split
     l1, l2 = ridge if ridge is not None else ridge_strength(g)
     free = (~ndi.binary_dilation(ink, iterations=2)).astype(np.float32)
     wsum = cv2.GaussianBlur(free, (0, 0), 5.0)
@@ -92,7 +97,7 @@ def faint_lines(g, ink, B, hi=12.0, lo=6.0, mean_min=14.0, min_len=4, aniso=0.6,
     # インクと一緒に細線化して、インクから続く線は繋がったまま取り出す
     sk = skeletonize(cand | ink) & ~ink
     junc = np.zeros_like(sk)
-    if ground == "any":
+    if split:
         # 枝分かれの画素で切って、1 本ずつ見る。残した線に接する枝分かれの画素は、最後に戻す
         u = sk.astype(np.float32)
         junc = sk & (cv2.filter2D(u, -1, np.ones((3, 3), np.float32), borderType=cv2.BORDER_CONSTANT) - u >= 3)
@@ -167,7 +172,7 @@ def faint_lines(g, ink, B, hi=12.0, lo=6.0, mean_min=14.0, min_len=4, aniso=0.6,
     out = sk & np.isin(lab, idx[ok])
     # 枝分かれの画素は 2〜3 個かたまっている。残した線に接するかたまりを、丸ごと戻す（1 個でも欠けると線が切れる）
     out |= ndi.binary_propagation(junc & ndi.binary_dilation(out, structure=st), structure=st, mask=junc)
-    if ground == "any":
+    if split:
         # 曲がり角では尾根が線状の条件を外れ、芯が 1 画素だけ途切れる。別々の芯の端どうしが 1 画素あきで向かい合う所を埋める
         u = out.astype(np.float32)
         tip = out & (cv2.filter2D(u, -1, np.ones((3, 3), np.float32), borderType=cv2.BORDER_CONSTANT) - u == 1)
@@ -184,6 +189,72 @@ PROFILES = {
     "recall": dict(ground="any", mean_min=11.0, min_len=6),
     "clean": dict(ground="near_white", mean_min=14.0, min_len=12),
 }
+
+
+BETA_CUT_MIN = 50.0  # ベタの中で白抜きとみなす画素の、明るさの下限（濃い灰色の面を白抜きにしない）
+R_FAT = 11.0  # これより太い所（この半径の円が入る所）は、線にせずベタのままにする（px）
+SOLID_RAMP = 3  # ベタの際で、地の推定から外す幅（px）。縁の中間調の幅
+T_FULL = 90.0  # 地がこれ以上明るければ、紙の白までそろえる
+T_NONE = 60.0  # 地がこれ以下なら、そろえない（濃いトーンやベタに近い黒い面。持ち上げると、黒い面がインクでなくなる。b11 の髪）
+
+
+def flatten_gain(T, tex, paper):
+    """地を紙の白にそろえるために、入力の濃さに掛ける倍率。粒のある地（tex=1）と暗い地（T_NONE 以下）は 1、
+    そのあいだ（T_NONE〜T_FULL）は倍率を連続に下げる（倍率は最大でも paper/T_FULL。地のむらを 3 倍近くまでしか増やさない）"""
+    full = paper / np.clip(T + (paper - T) * tex, T_FULL, paper)
+    return 1.0 + (full - 1.0) * np.clip((T - T_NONE) / (T_FULL - T_NONE), 0.0, 1.0)
+
+
+def ground_level(gray, line_max_width=14.0, ink_black=36.0, depth=8.0):
+    """線とベタを除いた「地」の明るさ。戻り値: (T, 粒のある地の重み 0〜1, 紙の白)
+
+    入力は、トーンを想定した滑らかな灰色の面に線が引かれていることが多い。灰色の地の上の線は、白地の線と同じ濃さでも
+    「地に対する暗さ」が足りずに落ちる。先に地を求めておき、separate_layers は地を割って白地にそろえた画像から線を拾う。
+
+      * 細い暗部（線、点、網点の粒）を closing で消す。3×3 の中央値を先に掛けて、地のざらつきが closing で
+        明るいほうへ寄るのを抑える（中央値も closing も、まっすぐな濃淡の境界は動かさない）。
+      * closing で消えた所（線とその縁の中間調）と、closing でも黒いままの所（ベタ）は、外側のいちばん近い地の値で埋める。
+        線の両側で地が違うとき（白い顔と灰色の背景のあいだの輪郭線）、地の境目が線の芯の下に来る。
+      * 粒のある地（網点、砂目、織り目）は対象にしない。粒は closing で消えて、粒のあいだの明るさが地になる。そこを
+        白地にそろえると、粒が白地の点や短い線として残る。粒のある地は、暗い細部と地が縦にも横にも細かく入れ替わる
+        （縦横 25px の窓で、横の並びでも縦の並びでも 1px あたり 0.16 回以上。周期 12px 以下の網点や網目に当たる）。
+        線は、横切る向きにしか入れ替わらない。粒のある地では重み 1 を返す（そこでは地を紙の白とみなして、これまでどおりに扱う）。
+        斜めに密に並ぶハッチング（間隔 9px 以下）も粒のある地とみなされるが、そこはこれまでどおりに扱われるだけで、害は無い。"""
+    g8 = np.ascontiguousarray(gray, dtype=np.uint8)
+    m = cv2.medianBlur(g8, 3)
+    k = int(line_max_width) | 1
+    C = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(np.float32)
+    mf = m.astype(np.float32)
+    solid = C < ink_black
+    # ベタの際は、縁の中間調が closing では消えない（ベタは太いので）。そこを地とみなすと、中間調の画素が紙の白まで
+    # 持ち上がって、ベタの縁が内側へ入る（ベタの中の白が広がる。実測 0.2px）。ベタから SOLID_RAMP px は地の推定から外す。
+    # 外すのは、すぐ外に明るい地がある所だけ。黒の中に粒が散る暗い面（b11 の髪）は、どの画素も黒から 3px 以内にあり、
+    # 全部を外すと、地が遠くの明るい値で埋まって面ごと持ち上がり、黒い髪がインクでなくなる
+    near = ndi.binary_dilation(solid, iterations=1)
+    light = ndi.binary_dilation((C >= T_FULL) & ~near, iterations=SOLID_RAMP - 1)
+    V = ndi.binary_dilation(C - mf > depth, iterations=1) | near | (ndi.binary_dilation(solid, iterations=SOLID_RAMP) & light)
+    bright = gray[gray >= 215]
+    paper = float(np.median(bright)) if bright.size >= 100 else 255.0
+    # 黒い面の中の細い明るい筋（ベタの中の白い線。幅 3px 未満で、取り除くと T_NONE より暗い面が残るもの）は、
+    # 灰色の地ではない。地とみなすと、筋そのものの明るさ（中央値で均されて 60〜130）が地になり、白い線が紙の白まで
+    # 持ち上がって、倍の幅に太る（幅 1.4px の線が 2.8px。ots_anko_f030 の服のひだ）。筋に挟まれた黒い面も、closing で
+    # 筋の明るさに埋まって「灰色の地の上の線」に見える。筋は紙の白とみなして（持ち上げない）、まわりもその値で埋める
+    op = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(np.float32)
+    streak = (mf - op > depth) & (op <= T_NONE)
+    C = np.where(streak, paper, C).astype(np.float32)
+    V &= ~streak
+    if V.all():
+        T = np.full(C.shape, 255.0, np.float32)
+    else:
+        iy, ix = ndi.distance_transform_edt(V, return_distances=False, return_indices=True)
+        T = C[iy, ix]
+    # 粒は、中央値を掛ける前の濃さで見る（細かい網点は、中央値で均されて消える）
+    grain = ((C - g8.astype(np.float32) > np.maximum(20.0, 0.12 * C)) & ~solid).astype(np.float32)
+    box = lambda v: cv2.boxFilter(v, -1, (25, 25), borderType=cv2.BORDER_REFLECT)
+    tx = box(np.abs(np.diff(grain, axis=1, prepend=grain[:, :1])))
+    ty = box(np.abs(np.diff(grain, axis=0, prepend=grain[:1])))
+    tex = np.clip(2.0 * cv2.GaussianBlur((np.minimum(tx, ty) >= 0.16).astype(np.float32), (0, 0), 5.0), 0.0, 1.0)
+    return T, tex, paper
 
 
 def small_islands(ink):
@@ -247,7 +318,10 @@ def separate_layers(gray: np.ndarray, *, line_max_width: float = 14.0, rel: floa
     "clean": 黒に近く、片側が白い線だけを拾う。トーンの粒はほぼ出ないが、トーンの上の線や影の中の線、淡い線が漏れる。"""
     if profile not in PROFILES:
         raise ValueError(f"profile は {' / '.join(PROFILES)} のどれか: {profile!r}")
-    g = gray.astype(np.float32)
+    # 滑らかな灰色の地を、紙の白にそろえる（ground_level）。以下の判定はすべて、そろえた後の画像 g に対して行う。
+    # 白地と粒のある地では、g は入力と同じ
+    T, tex, paper0 = ground_level(gray, line_max_width, ink_black)
+    g = np.clip(gray.astype(np.float32) * flatten_gain(T, tex, paper0), 0.0, 255.0)
     # トーンのテクスチャを均す（網点は高周波。線は 2px 以上あれば残る）
     g_s = cv2.GaussianBlur(g, (0, 0), 0.8)
     g_t = cv2.GaussianBlur(g, (0, 0), 1.6)
@@ -301,6 +375,11 @@ def separate_layers(gray: np.ndarray, *, line_max_width: float = 14.0, rel: floa
 
     # 薄い細線を先に拾う。飛び飛びにしか取れていない細い線が、ここで 1 本に繋がる
     # （先に斑点を落とすと、密に並ぶ細い線の断片が、互いの暗さのせいでトーンの粒とみなされて消える。b03: 帯の線）
+    # その前に、幅のある淡い線（幅 3〜5px で、濃さが地の 2〜3 割。ぼけた背景の線。灰色の地では、地に埋もれていた線）を拾う。
+    # 均した濃さはインクのしきい値に届かず、σ=1px の尾根では幅が広すぎて弱く出る。σ=2px の尾根に、同じ基準を当てる。
+    # 屋根や柵のように格子になっていることが多いので、枝分かれで切って 1 本ずつ見る。
+    # σ=1px より先に拾う（後にすると、σ=1px が拾った断片のまわりの「輪」とみなして捨ててしまう）
+    ink |= faint_lines(g, ink, B, min_len=12, bridge=False, split=True, ridge=ridge_strength(g, 2.0))
     ridge = ridge_strength(g)
     ink |= faint_lines(g, ink, B, bridge=False, ridge=ridge)
 
@@ -370,7 +449,11 @@ def separate_layers(gray: np.ndarray, *, line_max_width: float = 14.0, rel: floa
     # 方針: 1 本の中心線で表現できるなら線、できないならベタ。
     # 太い塊ごとに「滑らかな線幅の中心線ストロークで描いたらどうなるか」を再構成し、
     # 元の形と十分一致（IoU）するときだけ線に戻す。角張った形・幅が不規則な形はベタのまま。
-    blab, bn = ndi.label(beta)
+    # 太い所（半径 R_FAT の円が入る所）は、ペンの線ではなく塗った面なので、判定に掛けずベタのままにする。
+    # 以前は塊ごとの平均の太さで見ていた。髪や服の黒い面は、細い所（毛先・太い輪郭線）が繋がっていて平均が下がり、
+    # 塊ごと線になって、半径 20〜40 の線で描かれた（中の白抜きの形が、太い線の包絡で決まり、崩れる）
+    fat = beta & (ndi.distance_transform_edt(edt < R_FAT) <= R_FAT + 0.5)
+    blab, bn = ndi.label(beta & ~fat)
     for i, sl in enumerate(ndi.find_objects(blab), start=1):
         comp = blab[sl] == i
         sk = skeletonize(comp)
@@ -380,8 +463,8 @@ def separate_layers(gray: np.ndarray, *, line_max_width: float = 14.0, rel: floa
         e = edt[sl]
         rv = e[sk]
         r_mean = float(rv.mean())
-        if len(rv) / (2.0 * r_mean) < 4.0 or r_mean > 11.0:
-            continue  # 細長くない塊、太すぎる塊は最初からベタ
+        if len(rv) / (2.0 * r_mean) < 4.0:
+            continue  # 細長くない塊は最初からベタ
         # 骨格に沿って線幅を均したもの（= ペンの滑らかな強弱で描ける太さ）
         skf = sk.astype(np.float32)
         num = cv2.GaussianBlur(e.astype(np.float32) * skf, (0, 0), 7.0)
@@ -395,22 +478,9 @@ def separate_layers(gray: np.ndarray, *, line_max_width: float = 14.0, rel: floa
         if iou >= centerline_iou:
             beta[sl][comp] = False
 
-    # ベタの中の細い白い線（髪の筋、黒い服のしわ）。幅 1px ほどの灰色の線で、均すとインクのしきい値より暗くなり、
-    # 明るい所だけが飛び飛びに白抜きになる。薄い細線と同じ方法を白黒逆にして、明るい尾根の芯（1 画素幅）をインクから抜く。
-    # 抜く幅は 1 画素でよい: 両側の輪郭線を、断面の白の量に合わせて寄せる（trace_v3.soft_radius）
-    # 短い筋や淡い筋まで抜くと、黒い面のむら（タイヤやフレームの照り）で輪郭線が細切れになるので、白地の薄い細線より厳しく取る
-    wl = faint_lines(255.0 - g, ~ink, np.zeros_like(B), mean_min=20.0, min_len=10, bridge=False) & beta
-    wlab, wn = ndi.label(wl, structure=np.ones((3, 3), bool))
-    if wn:
-        widx = np.arange(1, wn + 1)
-        wl &= np.isin(wlab, widx[ndi.sum_labels(wl, wlab, widx) >= 10])
-    if wl.any():
-        ink &= ~wl
-        beta &= ~wl
-        edt = ndi.distance_transform_edt(ink)
-
-    line = ink & ~beta
-    tone = (~ink) & (B < 215) & (B >= 60)
+    # トーン: インクでなく、地が中間の濃さの所。滑らかな灰色の地は g では白になっているので、そろえる前の地でも見る
+    Bt = np.minimum(B, T)
+    tone = (~ink) & (Bt < 215) & (Bt >= 60)
     # 被覆率: その画素がどれだけインクか（0〜1）。線幅をサブピクセルで測るのに使う。
     # トーンの上では粒を均した g_t を使う（ぼかしても断面の積分＝線幅は変わらない）
     # 背景は「近くのインクでない画素の平均」で取り直す（B はベタの近くで暗く引っぱられるため）
@@ -432,10 +502,57 @@ def separate_layers(gray: np.ndarray, *, line_max_width: float = 14.0, rel: floa
     Bw = np.where((Bw >= 215) | (ndi.binary_dilation(thin, iterations=3) & (Wd >= 215)), np.maximum(Bw, np.minimum(Wd, paper)), Bw)
     # ベタの中の細い白抜き（幅 2〜3px。近くにインクでない画素が無い）は、紙の白に対する濃さで測る。
     # B はここでは黒なので、B を背景にすると白抜きの中間調がすべて「白」になり、白抜きが太る（b03 の髪）
-    Bw = np.where((wsum <= 0.03) & (B < 60), paper, Bw).astype(np.float32)
+    # B が黒とは限らない: 白抜きそのものが B を持ち上げる（幅 1.5px の線のまわりで 70〜110）。ベタに挟まれた隙間
+    # （幅 6px 以下）も同じに扱う。B を背景にすると、明るさ 45 から上が「白」になり、幅 1.4px の線が 4〜5px の白抜きになる
+    between = ndi.binary_closing(beta, structure=cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)).astype(bool))
+    # 白い筋が何本か並ぶ所（黒い面の中の、幅 10〜20px の筋の束）も同じ: 筋のあいだの細い黒（幅 2〜5px）は、B（筋で 60〜70 に
+    # 持ち上がる）に対して測ると被覆率が 0.2〜0.3 しかなく、束の全体が 1 つの白抜きになって、黒は細い線でしか描かれない
+    # （b10 の髪）。近くにインクでない画素が無い所に限るので、ベタに挟まれた濃いトーン（インクでない画素がある）は変わらない
+    wide = cv2.morphologyEx(beta.astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))) > 0
+    Bw = np.where((wsum <= 0.03) & ((B < 60) | between | wide), paper, Bw).astype(np.float32)
+    # ベタのそば（4px 以内）の白: インクから 2px 離れた画素が少なく（幅 5〜9px のハイライトでは芯の 1〜4px だけ）、均した明るさ
+    # （g_t）は両側の黒で下がっているので、その平均は 170〜215 になる。背景が 215 を切ると、被覆率は均した画像で測られ、
+    # しきい値も下がって、白抜きが片側 0.3〜0.5px 太り、角が丸まる（塗りの縁が、入力の明るさ 50〜90 の所に来る）。
+    # ベタのそばに限り、背景を、ぼかす前の明るさの平均と、近くの白い面（幅 3px 以上。3x3 の最小値が白）の明るさで取り直す。
+    # 画像全体でぼかす前の平均に変えると、薄い粒のトーンの上の線が白地の線として測られて太る（b24 の格子柄で breaks が 13 増えた）
+    near_beta = cv2.dilate(beta.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+    Bn = np.maximum(Bw, np.where(wsum > 0.03, cv2.GaussianBlur(g * free, (0, 0), 5.0) / np.maximum(wsum, 1e-6), Bw))
+    Bn = np.where(Bn >= 215, np.maximum(Bn, np.minimum(Wd, paper)), Bn)
+    flat = cv2.dilate(cv2.erode(g, np.ones((3, 3), np.uint8)), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    Bn = np.where(flat >= 215, np.maximum(Bn, np.minimum(flat, paper)), Bn)
+    Bw = np.where(near_beta, Bn, Bw).astype(np.float32)
     den = np.maximum(Bw - 8.0, 20.0)
     cov = np.where(Bw >= 215, np.clip((Bw - g_s) / den, 0, 1), np.clip((Bw - g_t) / den, 0, 1)).astype(np.float32)
-    return {"ink": ink, "beta": beta, "line": line, "tone": tone, "B": B, "edt": edt, "g_s": g_s, "cov": cov, "cov_dot": cov_dot, "Bw": Bw, "added": added}
+    # ベタの縁は、ぼかす前の濃さで決める。均した g_s では、細い白抜きが痩せて切れる（幅 1.4px の白い線: 芯が 194 → 131）。
+    # まっすぐな縁の位置は、ぼかしても変わらない。ベタから離れたトーンの上は、粒を均した被覆率のまま
+    # ベタのそばでは、背景が 215 に届かなくても、ぼかす前の濃さで決める。背景を取り直しても 215 に届かない所（細い灰色の筋。
+    # 近くのインクでない画素が少し離れた所にしか無い）を均した画像で測ると、背景だけが上がって、筋が丸ごとインクになる
+    # （p1-5 の髪のハイライト。幅 2px、芯 199 の筋が消えた）
+    cov_e = np.where((Bw >= 215) | near_beta, np.clip((Bw - g) / den, 0, 1), cov).astype(np.float32)
+    # ベタの形は、被覆率 0.5 の等高線で決める（塗りの縁と同じ基準。betafit.fill_strokes）。マスクもそれに合わせる:
+    # ベタの際の、被覆率 0.5 以上の画素はベタに入れ、ベタの中の、被覆率 0.5 未満の明るい画素（白い線、ハイライトの縁）は抜く。
+    # 基準が食い違うと、塗りには無い白抜きのまわりに輪郭の線だけができる（細い灰色の線を囲む太い輪）。
+    # 1〜2 画素の抜けは、黒い面のむらなので抜かない
+    grow = ~ink & (cov_e >= 0.5)
+    add = ndi.binary_dilation(beta) & grow
+    # ベタに挟まれた隙間では、インクのマスクは「ほぼ黒」だけを取っているので、細い白抜きが両側で 1px ずつ広い。3px まで詰める
+    add |= ndi.binary_dilation(beta | add, iterations=2, mask=grow & between) & ~beta
+    cut = beta & (cov_e < 0.5) & (g_s >= BETA_CUT_MIN)
+    clab, cn = ndi.label(cut, structure=np.ones((3, 3), bool))
+    if cn:
+        cidx = np.arange(1, cn + 1)
+        cut &= np.isin(clab, cidx[ndi.sum_labels(cut, clab, cidx) >= 3])
+    if add.any() or cut.any():
+        ink = (ink | add) & ~cut
+        beta = (beta | add) & ~cut
+        edt = ndi.distance_transform_edt(ink)
+    line = ink & ~beta
+    # ベタの縁を決める量（betafit.fill_strokes が 0.5 の等高線を取る）。ふつうは被覆率そのもの。地も暗い所
+    # （濃いトーンの中のベタ。b11 の髪）では、被覆率は地に対する濃さなので、黒い画素でも 0.5 に届かず、塗りに白抜きが開く。
+    # ベタの中では、黒い画素（均した明るさが BETA_CUT_MIN より暗い）を、被覆率によらずインクとする（上の cut と同じ基準）
+    solid = np.where(beta, np.maximum(cov_e, np.clip(0.5 + (BETA_CUT_MIN - g_s) / 40.0, 0.0, 1.0)), cov_e).astype(np.float32)
+    return {"ink": ink, "beta": beta, "line": line, "tone": tone, "B": B, "edt": edt, "g_s": g_s, "cov": cov, "cov_dot": cov_dot, "Bw": Bw, "added": added,
+            "ground": T, "solid": solid}
 
 
 def layer_preview(layers) -> np.ndarray:
