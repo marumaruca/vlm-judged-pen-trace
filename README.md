@@ -146,19 +146,9 @@ vlm-judged-pen-trace/
   vendor/clipvec/         .clip 読み書きライブラリ（https://github.com/nekomimianko/clipvec, MIT）
   gen/                    入力画像の生成スクリプト（ComfyUI 向け。出力先は環境変数 GEN_OUTDIR、既定は inputs/ 配下）
   inputs/                 入力画像（pilot 8 枚、batch50 50 枚、batch500 500 枚。ローカル専用、リポジトリには含まない）
-  out/                    出力（ローカル専用、リポジトリには含まない）。下の表
+  out/                    出力（ローカル専用、リポジトリには含まない）
   .venv/                  Python 仮想環境（ローカル専用、リポジトリには含まない）
 ```
-
-`out/` にある出力と、それを作った版（開発機の手元にあるもの。どれも画像ごとのフォルダ＋`summary.csv`）:
-
-| フォルダ | 中身 |
-|---|---|
-| `out/batch50_recall_v315/` | batch50 の現在の出力（2026-12-08 夜の版。`docs/design.md` §3.15）。既定の版（`--profile recall`） |
-| `out/batch50_clean_v315/` | 同じ 50 枚を `--profile clean` でトレースした出力（同じ版） |
-| `out/batch50_recall/`、`out/batch50_clean/` | ひとつ前の版（§3.14）の出力。見比べ用に残してある |
-| `out/batch500_clean/` | batch500（2026-12-05 の 500 枚。512×512〜1536×2048）を `--profile clean` でトレースした出力。2026-12-05 の版（§3.13 より前）のもので、今の版では作り直していない（`tone.png` / `beta.png` も無い） |
-| `out/batch50/` | profile を入れる前（2026-12-03 夜の版）の出力。参照用に残してある。作ったコードは中の `code_snapshot/` |
 
 ## 使い方
 
