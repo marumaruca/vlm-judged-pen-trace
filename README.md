@@ -145,9 +145,6 @@ vlm-judged-pen-trace/
   .agents/skills/pen-judge/   判定役のスキル（.claude/skills/pen-judge/ は同じ内容のコピー）
   vendor/clipvec/         .clip 読み書きライブラリ（https://github.com/nekomimianko/clipvec, MIT）
   gen/                    入力画像の生成スクリプト（ComfyUI 向け。出力先は環境変数 GEN_OUTDIR、既定は inputs/ 配下）
-  inputs/                 入力画像（pilot 8 枚、batch50 50 枚、batch500 500 枚。ローカル専用、リポジトリには含まない）
-  out/                    出力（ローカル専用、リポジトリには含まない）
-  .venv/                  Python 仮想環境（ローカル専用、リポジトリには含まない）
 ```
 
 ## 使い方
